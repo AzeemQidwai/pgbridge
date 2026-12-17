@@ -514,7 +514,7 @@ class App(tk.Tk):
     def plan_signature(self):
         return (self.pg.host, self.pg.port, self.pg.dbname, self.pg.schema,
                 self.ms.server, self.ms.database, self.ms.schema, self.options.mode,
-                tuple((t.name, t.selected, t.plan, tuple(t.migrating_columns), t.source_filter)
+                tuple((t.name, t.selected, t.plan, tuple(t.migrating_columns), t.source_filter, t.appends)
                       for t in self.tables))
 
     def invalidate_plan(self):
@@ -630,7 +630,7 @@ class App(tk.Tk):
         self.job.tables = [
             {"name": t.name, "selected": t.selected, "plan": t.plan,
              "source_rows": t.source_rows, "target_rows": t.target_rows,
-             "row_filter": t.source_filter,
+             "row_filter": t.source_filter, "append": t.appends,
              "excluded_columns": list(t.exclude_columns),
              "why": list(t.exclusion_notes)}
             for t in self.tables]
@@ -1986,9 +1986,11 @@ class TablesStage(Stage):
             on_done=self._loaded, message="Reading schemas")
 
     def _loaded(self, tables: list[Table]):
-        kept = {t.name: t.date_filter for t in self.app.tables if t.date_filter}
+        kept = {t.name: t for t in self.app.tables if t.date_range}
         for table in tables:
-            table.date_filter = kept.get(table.name, "")
+            old = kept.get(table.name)
+            if old and old.date_range[0] in table.date_columns:
+                table.date_range, table.date_append = list(old.date_range), old.date_append
         self.app.tables = tables
         self.app.loaded_pair = (self.app.pg.dbname, self.app.ms.database)
         self._render()
@@ -2177,7 +2179,8 @@ class TablesStage(Stage):
                       wraplength=460).pack(anchor="w", pady=(0, 12))
         column = Field(panel, "Date column", self.fonts, kind="combo",
                        style_prefix="Root", values=columns, width=30)
-        column.set(columns[0])
+        start = picked[0].date_range or [columns[0], "", ""]
+        column.set(start[0])
         column.pack(anchor="w")
         dates = ttk.Frame(panel)
         dates.pack(anchor="w", pady=(12, 0))
@@ -2185,8 +2188,15 @@ class TablesStage(Stage):
         after.pack(side="left")
         before = Field(dates, "On or before (YYYY-MM-DD)", self.fonts, style_prefix="Root", width=16)
         before.pack(side="left", padx=(SP["md"], 0))
-        ttk.Label(panel, text="Leave a box empty for an open end. Both dates are inclusive.",
-                  style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
+        after.set(start[1])
+        before.set(start[2])
+        ttk.Label(panel, text="Leave a box empty for an open end. Both dates are inclusive; "
+                  "timestamps with a time zone are read in UTC.",
+                  style="Muted.TLabel", wraplength=460).pack(anchor="w", pady=(8, 0))
+        append = tk.BooleanVar(value=picked[0].date_append)
+        ttk.Checkbutton(panel, variable=append,
+                        text="Append: keep target rows outside this range (rows inside "
+                             "it are replaced; ignores 'Clear target')").pack(anchor="w", pady=(12, 0))
 
         def apply():
             try:
@@ -2197,11 +2207,13 @@ class TablesStage(Stage):
             done, lacking = [], []
             for table in picked:
                 if column.get() in table.date_columns:
-                    table.date_filter = date_predicate(column.get(), after.get(), before.get())
+                    table.date_range = [column.get(), after.get(), before.get()]
+                    table.date_append = append.get()
                     done.append(table.name)
                 else:
                     lacking.append(table.name)
-            self.app.say(f"Date filter on {', '.join(done)}: {picked[0].date_filter if done else ''}"
+            self.app.say(("Appending" if append.get() else "Date filter")
+                         + f" on {', '.join(done)}: {picked[0].date_filter if done else ''}"
                          + (f" — not applied to {', '.join(lacking)} (no column "
                             f"{column.get()})" if lacking else ""),
                          "warn" if lacking else "info")
@@ -2210,7 +2222,7 @@ class TablesStage(Stage):
 
         def clear():
             for table in picked:
-                table.date_filter = ""
+                table.date_range, table.date_append = [], False
             self.app.say(f"Date filter cleared on {names}.", "info")
             window.destroy()
             self._render()
@@ -2677,7 +2689,9 @@ class PreflightStage(Stage):
                 departures.append(f"  {table.name}: without " + " and ".join(bits))
             if table.date_filter and table.selected and table.plan != "skip" \
                     and table.does_data(self.app.options):
-                departures.append(f"  {table.name}: only rows where {table.date_filter}")
+                departures.append(f"  {table.name}: only rows where {table.date_filter}"
+                                  + (" — appended, target rows outside the range "
+                                     "are kept" if table.appends else ""))
         if departures:
             if not messagebox.askyesno(
                     "Confirm what is left behind",
@@ -2902,8 +2916,8 @@ class TransferStage(Stage):
                 messagebox.showwarning("Cannot resume", str(exc))
                 return
         chosen = [t for t in self.app.tables if t.selected]
-        if not options.clear_target and options.with_data and not options.resume and any(t.target_rows for t in chosen):
-            messagebox.showwarning("Target contains rows", "Enable Clear target tables or choose an empty target. This tool does not merge existing rows.")
+        if not options.clear_target and options.with_data and not options.resume and any(t.target_rows and not t.appends for t in chosen):
+            messagebox.showwarning("Target contains rows", "Enable Clear target tables, choose an empty target, or set an appending date filter on the Tables stage. This tool does not merge existing rows.")
             return
         rows = sum(t.source_rows for t in chosen)
         fresh = sum(1 for t in chosen if not t.target_exists)
@@ -2914,8 +2928,12 @@ class TransferStage(Stage):
         if options.with_data:
             verb = "Read and convert" if options.dry_run else "Write"
             lines.append(f"{verb} {rows:,} rows across {len(chosen)} tables")
-            if options.clear_target and not options.dry_run:
+            appending = [t for t in chosen if t.appends and t.does_data(options)]
+            if options.clear_target and not options.dry_run and len(appending) < len(chosen):
                 lines.append("Delete existing rows in those target tables first")
+            if appending and not options.dry_run:
+                lines.append(f"Append to {len(appending)} table(s): replace only rows in "
+                             "their date range, keep the rest")
             if not options.preserve_identity:
                 lines.append("Generate new identity values; foreign-key references are NOT remapped")
         if not messagebox.askyesno(
@@ -3042,7 +3060,9 @@ class TransferStage(Stage):
                 result = transport.results.get(table.name, {})
                 if (result.get("status") == "done" and not result.get("schema_only")
                         and not event.get("dry_run", self.app.options.dry_run)):
-                    table.target_rows = result.get("rows", table.target_rows)
+                    table.target_rows = (table.target_rows - result.get("replaced", 0)
+                                         + result.get("rows", 0)) if result.get("append") \
+                        else result.get("rows", table.target_rows)
         self.app.header.set_flowing(False)
         self.app.header.set_caption("")
         self.start_btn.set_enabled(True)

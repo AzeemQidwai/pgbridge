@@ -186,9 +186,35 @@ class Table:
     exclude_columns: list[str] = field(default_factory=list)
     row_filter: str = ""                 # a Postgres predicate, source-side
     exclusion_notes: list[str] = field(default_factory=list)
-    # The user's own date range, from date_predicate(). Kept apart from the
-    # preflight fix so re-running preflight never drops it.
-    date_filter: str = ""
+    # The user's own date range: [column, on_or_after, on_or_before], ISO dates,
+    # either may be "". Kept apart from the preflight fix so re-running
+    # preflight never drops it.
+    date_range: list[str] = field(default_factory=list)
+    # Append instead of reload: target rows outside the range stay, rows inside
+    # it are deleted and reloaded, so re-running a range never duplicates.
+    date_append: bool = False
+
+    def _date_sql(self, target: bool) -> str:
+        if not self.date_range:
+            return ""
+        column, after, before = self.date_range
+        kind = next((c.pg_type for c in self.columns if c.name == column), "")
+        return date_predicate(column, after, before,
+                              utc=kind == "timestamp with time zone", target=target)
+
+    @property
+    def date_filter(self) -> str:
+        """The date range as a Postgres predicate."""
+        return self._date_sql(target=False)
+
+    @property
+    def target_filter(self) -> str:
+        """The same range on the SQL Server copy of the table."""
+        return self._date_sql(target=True)
+
+    @property
+    def appends(self) -> bool:
+        return bool(self.date_append and self.date_range)
 
     @property
     def source_filter(self) -> str:
@@ -239,7 +265,7 @@ class Table:
         if does_s and not self.target_exists:
             bits.append("create")
         if self.date_filter:
-            bits.append("rows in date range")
+            bits.append("append date range" if self.appends else "rows in date range")
         if self.row_filter or self.exclude_columns:
             filtered = []
             if self.row_filter:
@@ -256,12 +282,18 @@ class Table:
 DATE_TYPES = ("date", "timestamp without time zone", "timestamp with time zone")
 
 
-def date_predicate(column: str, on_or_after: str = "", on_or_before: str = "") -> str:
-    """An inclusive date range on one column, as a Postgres predicate.
+def date_predicate(column: str, on_or_after: str = "", on_or_before: str = "",
+                   utc: bool = False, target: bool = False) -> str:
+    """An inclusive date range on one column, as a Postgres predicate, or as a
+    SQL Server one with `target`.
 
     Dates are ISO (YYYY-MM-DD) and parsed here, so nothing typed reaches the SQL
     unchecked. "On or before" means the whole day: a timestamp at 23:59 that day
     is kept, so the bound is "< the next day", not "<= midnight".
+
+    `utc` is for timestamptz: adapt() stores those as UTC on the target, so the
+    source bound is UTC midnight too, or the two sides would cut the range at
+    different instants and append mode would duplicate or drop boundary rows.
     """
     if not on_or_after and not on_or_before:
         raise ValueError("Give at least one date.")
@@ -272,12 +304,18 @@ def date_predicate(column: str, on_or_after: str = "", on_or_before: str = "") -
         raise ValueError("Dates must be YYYY-MM-DD.") from None
     if start and end and start > end:
         raise ValueError("The start date is after the end date.")
-    col = '"' + column.replace('"', '""') + '"'
+    if target:
+        col = "[" + column.replace("]", "]]") + "]"
+        lit = lambda d: f"CAST('{d.isoformat()}' AS date)"
+    else:
+        col = '"' + column.replace('"', '""') + '"'
+        lit = ((lambda d: f"TIMESTAMPTZ '{d.isoformat()} 00:00:00+00'") if utc
+               else (lambda d: f"DATE '{d.isoformat()}'"))
     parts = []
     if start:
-        parts.append(f"{col} >= DATE '{start.isoformat()}'")
+        parts.append(f"{col} >= {lit(start)}")
     if end:
-        parts.append(f"{col} < DATE '{(end + datetime.timedelta(days=1)).isoformat()}'")
+        parts.append(f"{col} < {lit(end + datetime.timedelta(days=1))}")
     return " AND ".join(parts)
 
 
@@ -1009,6 +1047,16 @@ class Preflight:
     def _target_not_empty(self, table: Table) -> list[Issue]:
         if table.target_rows == 0:
             return []
+        if table.appends:
+            return [Issue(
+                "note", table.name, "Appending to existing rows",
+                f"{table.target_rows:,} rows in target. Those inside the date range "
+                "are replaced; the rest are kept.",
+                "A source row whose key already exists outside the range fails "
+                "the load; widen the range to cover it.",
+                {"Rows in target now": f"{table.target_rows:,}",
+                 "Replaced on target": table.target_filter},
+                [table.date_range[0]])]
         pk = [c.name for c in table.columns if c.is_pk]
         facts = {"Rows in target now": f"{table.target_rows:,}",
                  "Rows to load from source": f"{table.source_rows:,}",
@@ -1499,7 +1547,7 @@ class Transport:
             "preserve_identity": self.options.preserve_identity,
             "tables": sorted([
                 [t.name, t.plan, sorted(t.exclude_columns), t.source_filter,
-                 t.migrating_columns] for t in self.tables
+                 t.migrating_columns, t.appends] for t in self.tables
             ], key=lambda item: item[0]),
         }
 
@@ -1722,7 +1770,17 @@ class Transport:
             tgt = self.conns.target()
             tcur = tgt.cursor()
             interrupted = table.name in self.force_clear
-            if (self.options.clear_target or interrupted) and not self.options.dry_run:
+            replaced = 0
+            if table.appends and not self.options.dry_run:
+                # Also how an interrupted append recovers: the same range again.
+                tcur.execute(f"DELETE FROM [{self.conns.ms.schema}].[{table.name}] "
+                             f"WHERE {table.target_filter}")
+                replaced = max(tcur.rowcount, 0)
+                self.log("info", f"{table.name}: appending — replaced "
+                         f"{replaced:,} target row(s) already in the "
+                         "range; rows outside it are kept.")
+                tgt.commit()
+            elif (self.options.clear_target or interrupted) and not self.options.dry_run:
                 if interrupted:
                     self.log("info", f"{table.name}: clearing a partial load "
                              "from the interrupted run.")
@@ -1789,6 +1847,9 @@ class Transport:
             self.results[table.name] = {
                 "status": status, "rows": moved, "seconds": time.time() - t0,
                 "plan": table.plan, "rows_rejected": self.rejected.get(table.name, 0)}
+            if table.appends:
+                self.results[table.name]["append"] = True
+                self.results[table.name]["replaced"] = replaced
             if excluded:
                 self.results[table.name]["rows_excluded"] = excluded
                 self.results[table.name]["row_filter"] = table.source_filter
@@ -2031,6 +2092,12 @@ class Verifier:
             "rows_verified": sum(r["target"] for r in rows if r["status"] == "ok"),
         }
 
+    @staticmethod
+    def _target_where(table: Table) -> str:
+        """An appended table also holds rows from earlier ranges: measure only
+        the range this run loaded."""
+        return f" WHERE {table.target_filter}" if table.appends else ""
+
     def _counts(self, table: Table, src, tgt) -> dict:
         """Compare like with like: a filtered table is measured against the rows
         it was actually asked to move, and says how many it left behind."""
@@ -2041,7 +2108,8 @@ class Verifier:
             src, f'SELECT COUNT(*) FROM "{self.conns.pg.schema}"."{table.name}"'
                  + where)[0]
         target = fetch_one(
-            tgt, f"SELECT COUNT(*) FROM [{self.conns.ms.schema}].[{table.name}]")[0]
+            tgt, f"SELECT COUNT(*) FROM [{self.conns.ms.schema}].[{table.name}]"
+                 + self._target_where(table))[0]
         ok = expected == target
         detail = "" if ok else f"{abs(expected - target):,} row difference"
         if where:
@@ -2050,6 +2118,9 @@ class Verifier:
             detail = f"{detail}; {note}" if detail else note
         if table.exclude_columns:
             note = "columns not sent: " + ", ".join(table.exclude_columns)
+            detail = f"{detail}; {note}" if detail else note
+        if table.appends:
+            note = "appended: target compared within the date range only"
             detail = f"{detail}; {note}" if detail else note
         return {"table": table.name, "source": expected, "target": target,
                 "status": "ok" if ok else "fail", "detail": detail,
@@ -2072,7 +2143,7 @@ class Verifier:
         t_vals = fetch_one(
             tgt, "SELECT " + ", ".join(f"SUM(CAST([{c}] AS decimal(38,6)))"
                                        for c in numeric)
-            + f" FROM [{self.conns.ms.schema}].[{table.name}]")
+            + f" FROM [{self.conns.ms.schema}].[{table.name}]" + self._target_where(table))
         drift = []
         for col, s, t in zip(numeric, s_vals, t_vals):
             if s is None and t is None:
@@ -2159,7 +2230,7 @@ class Verifier:
             + f' FROM "{self.conns.pg.schema}"."{table.name}"' + where)
         t_vals = fetch_one(
             tgt, "SELECT " + ", ".join(s[2] for s in specs)
-            + f" FROM [{self.conns.ms.schema}].[{table.name}]")
+            + f" FROM [{self.conns.ms.schema}].[{table.name}]" + self._target_where(table))
         drift = []
         for (label, _p, _m), s_val, t_val in zip(specs, s_vals, t_vals):
             if _same(s_val, t_val):
@@ -2364,6 +2435,8 @@ def job_text_report(job: dict) -> str:
             notes = []
             if t.get("row_filter"):
                 notes.append(f"filter {t['row_filter']}")
+            if t.get("append"):
+                notes.append("appended (target rows outside the range kept)")
             if t.get("excluded_columns"):
                 notes.append("without " + ", ".join(t["excluded_columns"]))
             if not t.get("selected", True):
@@ -2380,6 +2453,8 @@ def job_text_report(job: dict) -> str:
             out.append(f"  {t.get('name')}: plan '{t.get('plan', 'auto')}'")
             if t.get("row_filter"):
                 out.append(f"      rows kept only where: {t['row_filter']}")
+            if t.get("append"):
+                out.append("      appended: target rows outside the date range were kept")
             if t.get("excluded_columns"):
                 out.append("      columns not sent: "
                            + ", ".join(t["excluded_columns"]))
@@ -2479,7 +2554,8 @@ def write_report(path: str, pg: PgConfig, ms: MsConfig, options: Options,
     tables = tables or []
     partial = [
         {"table": t.name, "plan": t.plan,
-         "row_filter": t.source_filter, "excluded_columns": list(t.exclude_columns),
+         "row_filter": t.source_filter, "append": t.appends,
+         "excluded_columns": list(t.exclude_columns),
          "why": list(t.exclusion_notes),
          "source_rows": t.source_rows}
         for t in tables
