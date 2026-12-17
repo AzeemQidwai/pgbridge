@@ -19,7 +19,7 @@ from .engine import (PLANS, Connections, Introspector, Job, JobStore, MsConfig,
                      Options, PgConfig, Preflight, Table, Transport, Verifier,
                      BatchMigrator, BatchDatabaseItem,
                      job_text_report, new_job_id, read_checkpoint, write_report,
-                     estimate_transfer_size, format_bytes)
+                     estimate_transfer_size, format_bytes, date_predicate)
 from .theme import C, SP
 from .widgets import (BridgeHeader, Button, Field, LogView, Meter, Pill,
                       ScrollArea, StageRail, section)
@@ -514,7 +514,7 @@ class App(tk.Tk):
     def plan_signature(self):
         return (self.pg.host, self.pg.port, self.pg.dbname, self.pg.schema,
                 self.ms.server, self.ms.database, self.ms.schema, self.options.mode,
-                tuple((t.name, t.selected, t.plan, tuple(t.migrating_columns), t.row_filter)
+                tuple((t.name, t.selected, t.plan, tuple(t.migrating_columns), t.source_filter)
                       for t in self.tables))
 
     def invalidate_plan(self):
@@ -630,7 +630,7 @@ class App(tk.Tk):
         self.job.tables = [
             {"name": t.name, "selected": t.selected, "plan": t.plan,
              "source_rows": t.source_rows, "target_rows": t.target_rows,
-             "row_filter": t.row_filter,
+             "row_filter": t.source_filter,
              "excluded_columns": list(t.exclude_columns),
              "why": list(t.exclusion_notes)}
             for t in self.tables]
@@ -1940,6 +1940,8 @@ class TablesStage(Stage):
                                variant="primary", font=self.fonts["body"])
         self.next_btn.pack(side="right")
         self.next_btn.set_enabled(False)
+        Button(foot, "Date filter…", self._date_filter, variant="quiet", icon="◷",
+               font=self.fonts["small"], height=28).pack(side="right", padx=(0, SP["md"]))
 
     def reset(self):
         self.tree.delete(*self.tree.get_children())
@@ -1984,6 +1986,9 @@ class TablesStage(Stage):
             on_done=self._loaded, message="Reading schemas")
 
     def _loaded(self, tables: list[Table]):
+        kept = {t.name: t.date_filter for t in self.app.tables if t.date_filter}
+        for table in tables:
+            table.date_filter = kept.get(table.name, "")
         self.app.tables = tables
         self.app.loaded_pair = (self.app.pg.dbname, self.app.ms.database)
         self._render()
@@ -2094,15 +2099,16 @@ class TablesStage(Stage):
         widest = max(moving, key=lambda t: t.source_rows, default=None)
         self.stat_labels["tables"].configure(
             text=f"{len(chosen)} of {len(self.app.tables)}")
+        bound = "≤ " if any(t.source_filter for t in moving) else ""
         self.stat_labels["rows"].configure(
-            text=f"{rows_total:,}" if moving else "none — schema only")
+            text=f"{bound}{rows_total:,}" if moving else "none — schema only")
         self.stat_labels["create"].configure(text=f"{fresh}" if fresh else "—")
         self.stat_labels["dirty"].configure(text=f"{dirty}" if dirty else "—")
         self.stat_labels["widest"].configure(
             text=f"{widest.name} ({widest.source_rows:,})" if widest else "—")
 
         parts = [f"showing {len(rows)} of {len(self.app.tables)}"]
-        excluded = [t for t in chosen if t.row_filter or t.exclude_columns]
+        excluded = [t for t in chosen if t.source_filter or t.exclude_columns]
         if excluded:
             parts.append(f"{len(excluded)} moving partially")
         skipped = [t for t in self.app.tables if t.plan == "skip"]
@@ -2139,6 +2145,83 @@ class TablesStage(Stage):
         for table in self.app.tables:
             table.selected = table.target_exists
         self._render()
+
+    def _date_filter(self):
+        """Move only the rows whose date column falls in a range. Applies to every
+        highlighted table that has the chosen column."""
+        by_name = {t.name: t for t in self.app.tables}
+        picked = [by_name[n] for n in self.tree.selection() if n in by_name]
+        if not picked:
+            messagebox.showinfo("Date filter", "Highlight one or more tables first.",
+                                parent=self)
+            return
+        columns = picked[0].date_columns
+        if not columns:
+            messagebox.showinfo("Date filter", f"{picked[0].name} has no date or "
+                                "timestamp column.", parent=self)
+            return
+
+        window = tk.Toplevel(self)
+        window.title("Date filter · pgbridge")
+        window.configure(background=C["bg"])
+        window.transient(self.app)
+        window.resizable(False, False)
+        panel = ttk.Frame(window, padding=24)
+        panel.pack(fill="both", expand=True)
+        names = ", ".join(t.name for t in picked[:3]) + (" …" if len(picked) > 3 else "")
+        ttk.Label(panel, text=f"Only move rows by date — {names}",
+                  style="Muted.TLabel").pack(anchor="w", pady=(0, 12))
+        current = [f"{t.name}: {t.date_filter}" for t in picked if t.date_filter]
+        if current:
+            ttk.Label(panel, text="Now: " + "; ".join(current), style="Muted.TLabel",
+                      wraplength=460).pack(anchor="w", pady=(0, 12))
+        column = Field(panel, "Date column", self.fonts, kind="combo",
+                       style_prefix="Root", values=columns, width=30)
+        column.set(columns[0])
+        column.pack(anchor="w")
+        dates = ttk.Frame(panel)
+        dates.pack(anchor="w", pady=(12, 0))
+        after = Field(dates, "On or after (YYYY-MM-DD)", self.fonts, style_prefix="Root", width=16)
+        after.pack(side="left")
+        before = Field(dates, "On or before (YYYY-MM-DD)", self.fonts, style_prefix="Root", width=16)
+        before.pack(side="left", padx=(SP["md"], 0))
+        ttk.Label(panel, text="Leave a box empty for an open end. Both dates are inclusive.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
+
+        def apply():
+            try:
+                date_predicate(column.get(), after.get(), before.get())
+            except ValueError as exc:
+                messagebox.showerror("Date filter", str(exc), parent=window)
+                return
+            done, lacking = [], []
+            for table in picked:
+                if column.get() in table.date_columns:
+                    table.date_filter = date_predicate(column.get(), after.get(), before.get())
+                    done.append(table.name)
+                else:
+                    lacking.append(table.name)
+            self.app.say(f"Date filter on {', '.join(done)}: {picked[0].date_filter if done else ''}"
+                         + (f" — not applied to {', '.join(lacking)} (no column "
+                            f"{column.get()})" if lacking else ""),
+                         "warn" if lacking else "info")
+            window.destroy()
+            self._render()
+
+        def clear():
+            for table in picked:
+                table.date_filter = ""
+            self.app.say(f"Date filter cleared on {names}.", "info")
+            window.destroy()
+            self._render()
+
+        actions = ttk.Frame(panel)
+        actions.pack(fill="x", pady=(18, 0))
+        Button(actions, "Apply", apply, variant="primary",
+               font=self.fonts["body"]).pack(side="right")
+        Button(actions, "Remove filter", clear, variant="quiet",
+               font=self.fonts["small"]).pack(side="right", padx=(0, SP["sm"]))
+        window.grab_set()
 
 
 # ===========================================================================
@@ -2592,6 +2675,9 @@ class PreflightStage(Stage):
                 if table.exclude_columns:
                     bits.append("columns " + ", ".join(table.exclude_columns))
                 departures.append(f"  {table.name}: without " + " and ".join(bits))
+            if table.date_filter and table.selected and table.plan != "skip" \
+                    and table.does_data(self.app.options):
+                departures.append(f"  {table.name}: only rows where {table.date_filter}")
         if departures:
             if not messagebox.askyesno(
                     "Confirm what is left behind",
