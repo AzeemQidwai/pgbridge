@@ -186,6 +186,21 @@ class Table:
     exclude_columns: list[str] = field(default_factory=list)
     row_filter: str = ""                 # a Postgres predicate, source-side
     exclusion_notes: list[str] = field(default_factory=list)
+    # The user's own date range, from date_predicate(). Kept apart from the
+    # preflight fix so re-running preflight never drops it.
+    date_filter: str = ""
+
+    @property
+    def source_filter(self) -> str:
+        """Every predicate the source rows must pass, as one WHERE body."""
+        parts = [p for p in (self.row_filter, self.date_filter) if p]
+        if len(parts) < 2:
+            return "".join(parts)
+        return " AND ".join(f"({p})" for p in parts)
+
+    @property
+    def date_columns(self) -> list[str]:
+        return [c.name for c in self.columns if c.pg_type in DATE_TYPES]
 
     @property
     def column_names(self) -> list[str]:
@@ -223,6 +238,8 @@ class Table:
         bits = []
         if does_s and not self.target_exists:
             bits.append("create")
+        if self.date_filter:
+            bits.append("rows in date range")
         if self.row_filter or self.exclude_columns:
             filtered = []
             if self.row_filter:
@@ -231,9 +248,37 @@ class Table:
                 filtered.append(f"{len(self.exclude_columns)} col"
                                 + ("s" if len(self.exclude_columns) > 1 else ""))
             bits.append("clean data (−" + ", −".join(filtered) + ")")
-        else:
+        elif not self.date_filter:
             bits.append("all data")
         return " + ".join(bits)
+
+
+DATE_TYPES = ("date", "timestamp without time zone", "timestamp with time zone")
+
+
+def date_predicate(column: str, on_or_after: str = "", on_or_before: str = "") -> str:
+    """An inclusive date range on one column, as a Postgres predicate.
+
+    Dates are ISO (YYYY-MM-DD) and parsed here, so nothing typed reaches the SQL
+    unchecked. "On or before" means the whole day: a timestamp at 23:59 that day
+    is kept, so the bound is "< the next day", not "<= midnight".
+    """
+    if not on_or_after and not on_or_before:
+        raise ValueError("Give at least one date.")
+    try:
+        start = datetime.date.fromisoformat(on_or_after) if on_or_after else None
+        end = datetime.date.fromisoformat(on_or_before) if on_or_before else None
+    except ValueError:
+        raise ValueError("Dates must be YYYY-MM-DD.") from None
+    if start and end and start > end:
+        raise ValueError("The start date is after the end date.")
+    col = '"' + column.replace('"', '""') + '"'
+    parts = []
+    if start:
+        parts.append(f"{col} >= DATE '{start.isoformat()}'")
+    if end:
+        parts.append(f"{col} < DATE '{(end + datetime.timedelta(days=1)).isoformat()}'")
+    return " AND ".join(parts)
 
 
 @dataclass
@@ -610,7 +655,7 @@ def estimate_transfer_size(conns: Connections, tables: list[Table], options: Opt
                 if not columns:
                     raise ValueError("No columns selected")
                 qualified = quote(conns.pg.schema) + "." + quote(table.name)
-                where = f" WHERE {table.row_filter}" if table.row_filter else ""
+                where = f" WHERE {table.source_filter}" if table.source_filter else ""
                 count = table.source_rows
                 if where:
                     count = int(fetch_one(source, f"SELECT COUNT(*) FROM {qualified}{where}")[0])
@@ -1157,7 +1202,7 @@ class Preflight:
                     else f'"{name}"::text')
 
         grouped = ", ".join(norm(n) for n in target_key)
-        where = f" WHERE {table.row_filter}" if table.row_filter else ""
+        where = f" WHERE {table.source_filter}" if table.source_filter else ""
         table_ref = f'"{self.conns.pg.schema}"."{table.name}"'
         rows = fetch(src, (
             f"SELECT {grouped}, COUNT(*) AS n FROM {table_ref}{where} "
@@ -1453,7 +1498,7 @@ class Transport:
             "dry_run": self.options.dry_run,
             "preserve_identity": self.options.preserve_identity,
             "tables": sorted([
-                [t.name, t.plan, sorted(t.exclude_columns), t.row_filter,
+                [t.name, t.plan, sorted(t.exclude_columns), t.source_filter,
                  t.migrating_columns] for t in self.tables
             ], key=lambda item: item[0]),
         }
@@ -1647,10 +1692,10 @@ class Transport:
         if not columns:
             raise ValueError(f"{table.name}: every column is excluded, "
                              "so there is nothing to send")
-        where = f' WHERE {table.row_filter}' if table.row_filter else ""
+        where = f' WHERE {table.source_filter}' if table.source_filter else ""
         total = table.source_rows
         excluded = 0
-        if table.row_filter:
+        if table.source_filter:
             # Count what the filter leaves behind before moving anything: an
             # excluded row is a deliberate omission and has to be on the record.
             with closing(self.conns.source()) as count_conn:
@@ -1660,7 +1705,7 @@ class Transport:
                     + where)[0]
             excluded = max(table.source_rows - total, 0)
             self.log("warn", f"{table.name}: leaving {excluded:,} row(s) behind "
-                     f"({table.row_filter}); {total:,} will move.")
+                     f"({table.source_filter}); {total:,} will move.")
         if table.exclude_columns:
             self.log("warn", f"{table.name}: not sending "
                      + ", ".join(table.exclude_columns)
@@ -1746,7 +1791,7 @@ class Transport:
                 "plan": table.plan, "rows_rejected": self.rejected.get(table.name, 0)}
             if excluded:
                 self.results[table.name]["rows_excluded"] = excluded
-                self.results[table.name]["row_filter"] = table.row_filter
+                self.results[table.name]["row_filter"] = table.source_filter
             if table.exclude_columns:
                 self.results[table.name]["columns_excluded"] = \
                     list(table.exclude_columns)
@@ -1989,7 +2034,7 @@ class Verifier:
     def _counts(self, table: Table, src, tgt) -> dict:
         """Compare like with like: a filtered table is measured against the rows
         it was actually asked to move, and says how many it left behind."""
-        where = f" WHERE {table.row_filter}" if table.row_filter else ""
+        where = f" WHERE {table.source_filter}" if table.source_filter else ""
         total = fetch_one(
             src, f'SELECT COUNT(*) FROM "{self.conns.pg.schema}"."{table.name}"')[0]
         expected = total if not where else fetch_one(
@@ -2001,7 +2046,7 @@ class Verifier:
         detail = "" if ok else f"{abs(expected - target):,} row difference"
         if where:
             note = (f"{total - expected:,} row(s) excluded by "
-                    f"{table.row_filter}")
+                    f"{table.source_filter}")
             detail = f"{detail}; {note}" if detail else note
         if table.exclude_columns:
             note = "columns not sent: " + ", ".join(table.exclude_columns)
@@ -2023,7 +2068,7 @@ class Verifier:
         s_vals = fetch_one(
             src, "SELECT " + ", ".join(f'SUM("{c}")' for c in numeric)
             + f' FROM "{self.conns.pg.schema}"."{table.name}"'
-            + (f" WHERE {table.row_filter}" if table.row_filter else ""))
+            + (f" WHERE {table.source_filter}" if table.source_filter else ""))
         t_vals = fetch_one(
             tgt, "SELECT " + ", ".join(f"SUM(CAST([{c}] AS decimal(38,6)))"
                                        for c in numeric)
@@ -2108,7 +2153,7 @@ class Verifier:
         specs = self._profile_specs(table)
         if not specs:
             return {}
-        where = f" WHERE {table.row_filter}" if table.row_filter else ""
+        where = f" WHERE {table.source_filter}" if table.source_filter else ""
         s_vals = fetch_one(
             src, "SELECT " + ", ".join(s[1] for s in specs)
             + f' FROM "{self.conns.pg.schema}"."{table.name}"' + where)
@@ -2138,7 +2183,7 @@ class Verifier:
             return {"status": "fail", "sampled": 0,
                     "detail": "Row sampling requires a migrated primary key; choose profile verification or supply a stable key."}
         cols = table.migrating_columns
-        where = f" WHERE {table.row_filter}" if table.row_filter else ""
+        where = f" WHERE {table.source_filter}" if table.source_filter else ""
         s_rows = fetch(src, "SELECT " + ", ".join(f'"{c}"' for c in cols)
             + f' FROM "{self.conns.pg.schema}"."{table.name}"{where} '
             + "ORDER BY " + ", ".join(f'"{c}"' for c in pk) + f" LIMIT {int(size)}")
@@ -2434,11 +2479,11 @@ def write_report(path: str, pg: PgConfig, ms: MsConfig, options: Options,
     tables = tables or []
     partial = [
         {"table": t.name, "plan": t.plan,
-         "row_filter": t.row_filter, "excluded_columns": list(t.exclude_columns),
+         "row_filter": t.source_filter, "excluded_columns": list(t.exclude_columns),
          "why": list(t.exclusion_notes),
          "source_rows": t.source_rows}
         for t in tables
-        if t.plan != "auto" or t.row_filter or t.exclude_columns or not t.selected
+        if t.plan != "auto" or t.source_filter or t.exclude_columns or not t.selected
     ]
     payload = {
         "generated": datetime.datetime.now().isoformat(timespec="seconds"),
